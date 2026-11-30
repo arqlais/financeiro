@@ -608,6 +608,8 @@ body:has(.scrim){overflow:hidden}
 .pt-r [data-edit]{cursor:pointer}
 .pt-q{font-weight:600;font-size:.72rem}.pt-q.lais{color:var(--lais)}.pt-q.igor{color:var(--igor)}.pt-q.juntos{color:var(--juntos)}
 .pt-d{min-width:0;display:flex;flex-direction:column;gap:1px;overflow-wrap:break-word;line-height:1.3}.pt-d small{color:var(--muted);font-size:.7rem}.pt-d small.pp{color:var(--warn)}
+.pt-d small.tm{display:flex;align-items:center;gap:3px}.pt-d small.tm .ico{width:11px;height:11px}
+.cont.rec b{display:flex;align-items:center;gap:5px}
 .pt-dt{color:var(--muted);font-size:.76rem}.pt-dt.late{color:var(--bad)}
 .pt-v{text-align:right;font-weight:600;white-space:nowrap}
 .pt-c{display:flex;justify-content:center}
@@ -1315,9 +1317,27 @@ async function migrarRoxoPj(){
   try{ for(const i of alvo) await store.patch(i.id,{banco:'nubank pj'}); await store.put({id:MK,tipo:'migracao',em:new Date().toISOString(),n:alvo.length});
     if(alvo.length) toast(`${alvo.length} contas do roxinho foram para o nubank pj`,'card'); }catch(e){}
 }
+// one time: the bills that are clearly monthly (juros de obra, mrv, mensalidades, claro, assinaturas, casa) become "repete todo mês".
+// found in this month -> marked; only in an older month (e.g. casa, not paid in november) -> a copy goes to next month
+async function migrarRecorrentes(){
+  const MK='migr_recorrentes'; if(items.has(MK)) return;
+  const cur=today().slice(0,7), nx=addM(cur,1), meses=[cur,addM(cur,-1),addM(cur,-2)], all=[...items.values()].filter(i=>i.tipo==='conta'&&!i.removido&&!parc(i.desc));
+  const RX=[/juros\s*(de\s*)?obra/i,/\bmrv\b/i,/mensalidade/i,/\bclaro\b/i,/assinatura/i,/^\s*casa\b/i]; let n=0;
+  try{
+    for(const rx of RX){ const hit=all.filter(i=>meses.includes(i.mes)&&rx.test(i.desc||'')); if(!hit.length) continue;
+      const ult=hit.reduce((a,i)=>i.mes>a?i.mes:a,'');
+      for(const i of hit.filter(i=>i.mes===ult)){
+        if(ult===cur){ if(!i.rec){ await store.patch(i.id,{rec:true}); n++; } continue; }
+        if([...items.values()].some(c=>c.tipo==='conta'&&(c.mes===cur||c.mes===nx)&&c.quem+'|'+baseOf(c)===i.quem+'|'+baseOf(i))) continue;
+        const it={id:`rec_${nx}_${i.quem}_${slug(baseOf(i))}`,tipo:'conta',quem:i.quem,desc:i.desc,valor:i.valor,data:i.data?addMd(i.data,(+nx.slice(0,4)-+i.mes.slice(0,4))*12+(+nx.slice(5)-+i.mes.slice(5))):`${nx}-10`,mes:nx,pago:false,auto:true,rec:true};
+        if(i.banco!==undefined) it.banco=i.banco; items.set(it.id,it); await store.put(it); n++; } }
+    await store.put({id:MK,tipo:'migracao',em:new Date().toISOString(),n});
+    if(n) toast(`${n} conta${n>1?'s':''} marcada${n>1?'s':''} como "todo mês"`,'repeat');
+  }catch(e){}
+}
 async function autoParcelas(){
   if(autoDone||!canWrite||!store) return; autoDone=true;
-  await migrarRoxo(); await migrarNubank(); await migrarRoxoPj(); await migrarAssinIgor(); await migrarBoneIgor();
+  await migrarRoxo(); await migrarNubank(); await migrarRoxoPj(); await migrarAssinIgor(); await migrarBoneIgor(); await migrarRecorrentes();
   const cur=today().slice(0,7); let n=0;
   for(const m of [cur, addM(cur,1)]){
     const prev=addM(m,-1);
@@ -1333,6 +1353,19 @@ async function autoParcelas(){
       try{ await store.put(it); }catch(e){}
     }
   }
+  // bills marked "repete todo mês" go on to this month and the next by themselves (same value, editable), until "até";
+  // a copy that gets deleted stays deleted (kept as removido), and the chain stops there
+  let r=0; for(const m of [cur, addM(cur,1)]){
+    const prev=addM(m,-1), all=[...items.values()];
+    const keys=new Set(all.filter(i=>i.mes===m&&i.tipo==='conta').map(i=>i.quem+'|'+baseOf(i)));
+    for(const c of all.filter(i=>i.mes===prev&&i.tipo==='conta'&&!i.removido&&i.rec&&!parc(i.desc))){
+      if(c.ate&&m>c.ate) continue; const k=c.quem+'|'+baseOf(c); if(keys.has(k)) continue;
+      const id=`rec_${m}_${c.quem}_${slug(baseOf(c))}`; if(items.has(id)) continue;
+      const it={id,tipo:'conta',quem:c.quem,desc:c.desc,valor:c.valor,data:c.data?addMd(c.data,1):`${m}-10`,mes:m,pago:false,auto:true,rec:true};
+      if(c.ate) it.ate=c.ate; if(c.banco!==undefined) it.banco=c.banco; if(c.div?.length) it.div=c.div.map(x=>({n:x.n,v:x.v,ok:false}));
+      if(c.partes?.length){ const ps=c.partes.filter(x=>!parc(x.d)).map(x=>({...x,ok:false})); if(ps.length) it.partes=ps; }
+      items.set(id,it); keys.add(k); r++; try{ await store.put(it); }catch(e){} } }
+  n+=r;
   // fixed bills (the same one in each of the last two months, not an installment) repeat in the current month by themselves;
   // a repeated bill that gets deleted stays deleted (it is kept as removido), so it is never created twice
   let f=0; { const m=cur, p1=addM(m,-1), p2=addM(m,-2), all=[...items.values()];
@@ -1415,7 +1448,7 @@ function monthNav(){
 function quickForm(p,tipo,fixo){
   const t=today(), m=ui.mes; let qq=ui.qquem||'juntos'; if(tipo==='entrada'&&qq==='juntos') qq='lais';
   const dDef=m===t.slice(0,7)?t:`${m}-${tipo==='conta'?'10':'01'}`;
-  const extra=tipo==='conta'?`<select id="${p}-parc" data-keep aria-label="parcelas">${[1,2,3,4,5,6,7,8,9,10,12,18,24].map(n=>`<option value="${n}">${n===1?'à vista':n+'x'}</option>`).join('')}</select>
+  const extra=tipo==='conta'?`<select id="${p}-parc" data-keep aria-label="parcelas"><option value="1">à vista</option><option value="rec">todo mês</option>${[2,3,4,5,6,7,8,9,10,12,18,24].map(n=>`<option value="${n}">${n}x</option>`).join('')}</select>
       <select id="${p}-bank" data-keep aria-label="cartão"><option value="">cartão</option><option value="boleto">boleto ou pix</option>${bkAtivos().map(b=>`<option value="${b}">${b}</option>`).join('')}</select>`
     :'';
   return `<form class="qadd" id="${p}F" data-tipo="${tipo}" novalidate>
@@ -1513,7 +1546,7 @@ function tabela(tipo,m){
   const row=(i,sub)=>{ const ps=partesDe(i), nIt=ps.length+(((+i.valor||0)-ps.reduce((t,p)=>t+(+p.v||0),0))>0.004?1:0), rec=ps.reduce((t,p)=>t+(p.q==='grupo'&&!p.ok?+p.v||0:0),0), abre=ps.length&&ui.partes?.includes(i.id), b=ck?banco(i):null, k=b&&b!=='boleto'?B[b]||B['outro cartão']:null, pp=ck&&!i.pago?pagoParte(i):0, late=ck&&!i.pago&&i.data&&i.data<t;
     return `<div class="pt-r ${ck&&i.pago?'paid':''} ${sub?'pt-sub':''} ${k?'cartao':''}" ${k?`style="--bk:${k.c}"`:''}>
       <span class="pt-q ${i.quem}" data-edit="${esc(i.id)}">${QUEM[i.quem]||''}</span>
-      <span class="pt-d" data-edit="${esc(i.id)}">${esc(i.desc)}${k&&!sub&&(i.desc||'').trim().toLowerCase()!==b?`<small><i class="bk-dot" style="background:${k.c}"></i>${esc(b)}</small>`:''}${pp>0?`<small class="pp">pagou ${fmt(pp)} · falta ${fmt(resta(i))}</small>`:''}${ps.length?`<small class="pp-tg" data-partes="${esc(i.id)}">${nIt} ${nIt>1?'itens':'item'}${ic('chev','sm')}</small>${rec>0?`<small class="rec">a receber ${fmt(rec)}</small>`:''}`:''}</span>
+      <span class="pt-d" data-edit="${esc(i.id)}">${esc(i.desc)}${i.rec&&!sub?`<small class="tm">${ic('repeat','sm')}todo mês${i.ate?' até '+mName(i.ate).slice(0,3)+'/'+i.ate.slice(2,4):''}</small>`:''}${k&&!sub&&(i.desc||'').trim().toLowerCase()!==b?`<small><i class="bk-dot" style="background:${k.c}"></i>${esc(b)}</small>`:''}${pp>0?`<small class="pp">pagou ${fmt(pp)} · falta ${fmt(resta(i))}</small>`:''}${ps.length?`<small class="pp-tg" data-partes="${esc(i.id)}">${nIt} ${nIt>1?'itens':'item'}${ic('chev','sm')}</small>${rec>0?`<small class="rec">a receber ${fmt(rec)}</small>`:''}`:''}</span>
       <span class="pt-dt ${late?'late':''}" data-edit="${esc(i.id)}">${dm(i.data)}</span>
       <span class="pt-v num" data-edit="${esc(i.id)}">${fmt(i.valor)}</span>
       <span class="pt-c">${ck?`<button class="box sm ${i.pago?'on':pp>0?'half':''}" data-pagar="${esc(i.id)}" aria-label="${i.pago?'desmarcar':'marcar como paga'}" ${canWrite?'':'disabled'}>${i.pago?ic('check','sm'):''}</button>`:''}</span></div>${abre?(()=>{ const resto=Math.round(((+i.valor||0)-ps.reduce((t,p)=>t+(+p.v||0),0))*100)/100;
@@ -1620,7 +1653,7 @@ function lista(tipo,list,total){
   if(canWrite) h+=ui.add===tipo?`<div class="addrow">${quickForm(PFX[tipo],tipo,true)}<button class="link" data-addrow="">fechar</button></div>`
     :`<button class="addbtn" data-addrow="${tipo}">${ic('plus','sm')} adicionar ${um}</button>`;
   if(tipo==='conta'){
-    const meta=c=>{ const b=banco(c), late=!c.pago&&c.data&&c.data<t; return [quemTxt(c), c.data?(late?`<span class="late">venceu ${dm(c.data)}</span>`:'vence '+dm(c.data)):'', b&&b!=='boleto'?`<span class="qn"><span class="bk-dot" style="background:${(BK()[b]||BANKS['outro cartão']).c}"></span>${esc(b)}</span>`:''].filter(Boolean).join(' · '); };
+    const meta=c=>{ const b=banco(c), late=!c.pago&&c.data&&c.data<t; return [quemTxt(c), c.rec?`<span class="qn">${ic('repeat','sm')}todo mês${c.ate?' até '+mName(c.ate).slice(0,3)+'/'+c.ate.slice(2,4):''}</span>`:'', c.data?(late?`<span class="late">venceu ${dm(c.data)}</span>`:'vence '+dm(c.data)):'', b&&b!=='boleto'?`<span class="qn"><span class="bk-dot" style="background:${(BK()[b]||BANKS['outro cartão']).c}"></span>${esc(b)}</span>`:''].filter(Boolean).join(' · '); };
     if(!list.length) h+=bloco('',`<div class="vazio">nenhuma conta neste mês.</div>`);
     // a card with more than one bill this month becomes one fatura; everything else stays a single line, all by due date
     const g=new Map(); list.forEach(c=>{const b=banco(c); if(b&&b!=='boleto'){ if(!g.has(b)) g.set(b,[]); g.get(b).push(c); }});
@@ -1631,7 +1664,7 @@ function lista(tipo,list,total){
     if(ab.length) h+=bloco(`<span>${ic('clock','sm')} a pagar</span><span class="num">${fmt(sumResta(list))}</span>`,wrap(ab));
     if(pg.length) h+=bloco(`<span>${ic('check','sm')} pagas</span><span class="num">${fmt(sum(list.filter(c=>c.pago)))}</span>`,wrap(pg));
     h+=receberFoot(list);
-    if(canWrite&&list.length) h+=`<div class="more"><span>parcelas passam sozinhas para o mês seguinte.</span><button class="link" data-copiar="1">repetir as fixas em ${mName(addM(ui.mes,1))}</button></div>`;
+    if(canWrite&&list.length) h+=`<div class="more"><span>parcelas e contas de todo mês passam sozinhas para o mês seguinte.</span><button class="link" data-copiar="1">repetir as fixas em ${mName(addM(ui.mes,1))}</button></div>`;
   } else if(tipo==='gasto'){
     let l=ui.cat?list.filter(g=>cat(g)===ui.cat):list; l=[...l].sort((a,b)=>(b.data||'').localeCompare(a.data||''));
     if(!l.length) h+=bloco('',`<div class="vazio">nenhuma saída neste mês.</div>`);
@@ -1828,7 +1861,7 @@ async function quickAdd(p,force){
   if(tipo==='conta'&&/^p[ecg]$/.test(p)&&data&&data.slice(0,7)===addM(ui.mes,1)) base.mes=ui.mes;
   if(tipo==='conta'){ base.pago=false; const sel=$('#'+p+'-bank'), auto=banco({tipo:'conta',desc,quem})||'', b=sel?sel.value:auto; if(sel&&b&&b!==auto) base.banco=b==='boleto'?'':b;
     const dc=BK()[b||auto]?.dia; if(dc){ base.data=diaNoMes(base.mes,dc); } }
-  const n=tipo==='conta'?+($('#'+p+'-parc')?.value||1):1;
+  const pv=tipo==='conta'?($('#'+p+'-parc')?.value||'1'):'1', n=pv==='rec'?1:+pv; if(tipo==='conta'&&pv==='rec'&&!parc(desc)) base.rec=true;
   if(!force){ const dups=acharDup({...base,desc:n>1?`${desc} 1/${n}`:desc}); if(dups.length){ dupPend={p,base,dups}; abrirDup(); return; } }
   const seguir=p==='s'&&ui.cont;
   if(seguir){ ['desc','valor'].forEach(x=>$('#s-'+x).value=''); if($('#s-parc')) $('#s-parc').value='1'; if($('#s-bank')) $('#s-bank').value=ui.qbank||''; ui.contN=(ui.contN||0)+1; const cn=$('#contN'); if(cn) cn.textContent=`${ui.contN} lançado${ui.contN>1?'s':''}`; setTimeout(()=>$('#s-valor')?.focus(),30); }
@@ -1836,7 +1869,7 @@ async function quickAdd(p,force){
   const onde=base.mes!==ui.mes?` em ${mName(base.mes)}`:'';
   if(n>1){ const d0=data||base.mes+'-10'; for(let i=0;i<n;i++){ const dt=addMd(d0,i); await safe(store.put({...base,id:uid(),desc:`${desc} ${i+1}/${n}`,data:dt,mes:dt.slice(0,7)})); } toast(`${n} parcelas lançadas`,'layers'); }
   else { const M=metas(), antes={}; if(tipo==='gasto') for(const c of [cat(base),TOTAL]) if(M[c]) antes[c]=gastoCat(base.mes,c)/M[c];
-    await safe(store.put({...base,id:uid()}),tipo==='gasto'?`gasto em ${cat(base)}${onde}`:`${tipo} adicionada${onde}`);
+    await safe(store.put({...base,id:uid()}),tipo==='gasto'?`gasto em ${cat(base)}${onde}`:base.rec?`conta de todo mês adicionada${onde}`:`${tipo} adicionada${onde}`);
     for(const c of Object.keys(antes)){ const p=gastoCat(base.mes,c)/M[c];
       if(p>=1&&antes[c]<1){ toast(`${c}: passou da meta de ${mName(base.mes)}`,'alert'); break; }
       if(p>=.8&&antes[c]<.8){ toast(`${c}: já foi ${Math.round(p*100)}% da meta do mês`,'target'); break; } } }
@@ -2108,7 +2141,14 @@ async function reLogin(){
 
 // ---------- sheet ----------
 let form=null;
-function openSheet(it){ form={...it,partes:partesDe(it),confirm:false}; drawSheet(); }
+function openSheet(it){ form={...it,partes:partesDe(it),confirm:false,rec0:!!it.rec}; drawSheet(); }
+// "repete todo mês": the bill goes by itself to the next months (same value, editable there) until "até" or until it's turned off
+function vRec(f){
+  if(parc(f.desc)) return '';
+  const m0=f.mes||(f.data||ui.mes).slice(0,7), nx=addM(m0,1), ops=[]; for(let k=0;k<=48;k++){ const m=addM(m0,k); ops.push(`<option value="${m}" ${f.ate===m?'selected':''}>${mName(m)} de ${m.slice(0,4)}</option>`); }
+  return `<label class="cont rec"><input type="checkbox" id="f-rec" ${f.rec?'checked':''}><span class="sw-t"></span><span><b>${ic('repeat','sm')} repete todo mês</b><small>vai sozinha para o mês seguinte com o mesmo valor. lá dá para mudar o valor.</small></span></label>
+    ${f.rec?`<div class="f"><label for="f-ate">até quando</label><select id="f-ate"><option value="" ${!f.ate?'selected':''}>sem data para acabar</option>${ops.join('')}</select></div>`:''}`;
+}
 function drawSheet(){
   const f=form; if(!f){$('#sheetHost').innerHTML='';return;}
   const bk=f.bankSel!==undefined?f.bankSel:(banco({...f,tipo:'conta'})||'');
@@ -2125,6 +2165,7 @@ function drawSheet(){
     ${f.tipo==='conta'?`<details class="fold" data-fold="parc" ${f.parciais?.length||ui.fold?.parc?'open':''}><summary>pagar uma parte${f.parciais?.length?` <small>${f.parciais.length} pagamento${f.parciais.length>1?'s':''}</small>`:''}${ic('chev','sm')}</summary>${vParciais(f)}</details>`:''}
     ${f.tipo!=='entrada'?`<details class="fold" data-fold="div" ${f.partes?.length||f.partEdit!=null||ui.fold?.div?'open':''}><summary>dividir o valor${f.partes?.length?` <small>${f.partes.length} ${f.partes.length>1?'itens':'item'}</small>`:''}${ic('chev','sm')}</summary>${vDiv(f)}</details>`:''}
     ${f.tipo==='conta'?`<div class="f"><label for="f-pago">situação</label><select id="f-pago"><option value="0">a pagar</option><option value="1" ${f.pago?'selected':''}>paga</option></select></div>`:''}
+    ${f.tipo==='conta'?vRec(f)+`<button type="button" class="btn line" data-proxmes="1">${ic('ne','sm')} levar para ${mName(addM(f.mes||(f.data||ui.mes).slice(0,7),1))} e ajustar o valor</button>`:''}
     <p class="err" id="f-err" hidden></p>
     <div class="sheet-foot">${f.confirm?`<button type="button" class="btn line" style="color:var(--bad)" data-del="1">${ic('trash','sm')} confirmar exclusão</button>`:`<button type="button" class="btn line" data-askdel="1">${ic('trash','sm')} excluir</button>`}
       <button type="submit" class="btn dark">${ic('check','sm')} salvar</button></div>
@@ -2148,7 +2189,7 @@ function vDiv(f){
 }
 function readForm(){ const f=form; f.valor=$('#f-valor').value; f.desc=$('#f-desc').value; f.data=$('#f-data').value;
   if($('#f-cat')) f.cat=$('#f-cat').value; if($('#f-pago')) f.pago=$('#f-pago').value==='1';
-  if($('#f-bank')) f.bankSel=$('#f-bank').value; }
+  if($('#f-bank')) f.bankSel=$('#f-bank').value; if($('#f-rec')) f.rec=$('#f-rec').checked; if($('#f-ate')) f.ate=$('#f-ate').value; }
 const parseV=s=>{s=String(s).trim().replace(/[R$\s]/gi,''); if(s.includes(',')||/^\d{1,3}(\.\d{3})+$/.test(s)) s=s.replace(/\./g,'').replace(',','.'); const n=parseFloat(s); return isFinite(n)?Math.round(n*100)/100:NaN};
 async function submit(){
   readForm(); const f=form; const v=parseV(f.valor); const err=t=>{const e=$('#f-err');e.textContent=t;e.hidden=false};
@@ -2158,10 +2199,30 @@ async function submit(){
   if(f.tipo==='conta'&&f.mes&&o.data&&o.data.slice(0,7)===addM(f.mes,1)) o.mes=f.mes;
   if(f.tipo==='gasto'&&f.cat&&f.cat!==catGuess(o.desc)) o.cat=f.cat;
   if(f.tipo!=='entrada'&&f.partes?.length) o.partes=f.partes;
-  if(f.tipo==='conta'){ o.pago=!!f.pago; if(f.parciais?.length) o.parciais=f.parciais; const auto=banco({...o})||''; const sel=f.bankSel??auto; if(sel!==auto) o.banco=sel==='boleto'?'':sel; else if(f.banco!==undefined) o.banco=f.banco; if(f.auto) o.auto=true; }
+  if(f.tipo==='conta'){ o.pago=!!f.pago; if(f.parciais?.length) o.parciais=f.parciais; const auto=banco({...o})||''; const sel=f.bankSel??auto; if(sel!==auto) o.banco=sel==='boleto'?'':sel; else if(f.banco!==undefined) o.banco=f.banco; if(f.auto) o.auto=true; if(f.rec&&!parc(o.desc)){ o.rec=true; if(f.ate) o.ate=f.ate; } }
+  const rec0=f.rec0;
   form=null; drawSheet();
   await safe(store.put({...o,id:f.id}), o.mes!==ui.mes?`alterado · foi para ${mName(o.mes)}`:'alterado');
   if(o.tipo==='conta'&&o.partes?.length) propagarPartes({...o,id:f.id});
+  if(o.tipo==='conta'&&rec0&&(!o.rec||o.ate)) pararRec(o, o.rec?o.ate:o.mes);
+}
+// turned off "repete todo mês" (or set "até"): the copies already created after that month, still unpaid and untouched, go away
+async function pararRec(o,depois){
+  const k=o.quem+'|'+baseOf(o), alvo=[...items.values()].filter(i=>i.tipo==='conta'&&!i.removido&&i.auto&&i.rec&&!i.pago&&i.mes>depois&&i.quem+'|'+baseOf(i)===k);
+  for(const i of alvo) await safe(store.patch(i.id,{removido:true}));
+  if(alvo.length) toast(`tirei ${alvo.length} cópia${alvo.length>1?'s':''} dos próximos meses`,'check');
+}
+// "levar para o próximo mês": saves this bill and opens the next month's copy to adjust the value (or the one that is already there)
+async function levarProxMes(){
+  readForm(); const src={...form}; await submit(); if(form) return;
+  const m0=src.mes||(src.data||ui.mes).slice(0,7), nx=addM(m0,1), p=parc(src.desc);
+  if(p&&p.x>=p.y){ toast('essa já é a última parcela','check'); return; }
+  const desc=p?`${p.base} ${p.x+1}/${p.y}`:src.desc.trim(), quem=src.tipo==='entrada'&&src.quem==='juntos'?'lais':src.quem;
+  const ja=ofMes(nx,'conta').find(c=>!c.removido&&c.quem===quem&&baseOf(c)===baseOf({desc}));
+  if(ja){ openSheet(ja); toast(`já está em ${mName(nx)}. ajuste o valor e salve`,'check'); return; }
+  const it={id:uid(),tipo:'conta',quem,desc,valor:parseV(src.valor),data:src.data?addMd(src.data,1):`${nx}-10`,mes:nx,pago:false};
+  const b=items.get(src.id)?.banco; if(b!==undefined) it.banco=b; if(src.rec&&!p){ it.rec=true; if(src.ate) it.ate=src.ate; }
+  openSheet(it); toast(`conta de ${mName(nx)}: confira o valor e salve`,'ne');
 }
 // an installment inside a bill (e.g. "tênis 1/7" on the itaú bill) goes on to the same card's bill in the next months:
 // 2/7 next month, 3/7 the month after… It joins that month's bill of the same card (or same name); with none, a bill is created.
@@ -2195,7 +2256,7 @@ async function exportCsv(){
 
 // ---------- events ----------
 document.addEventListener('click',e=>{
-  const t=e.target.closest('[data-divedit],[data-diveditx],[data-partes],[data-calfor],[data-calclose],[data-calnav],[data-calpick],[data-google],[data-recarregar],[data-esqueci],[data-addrow],[data-jump],[data-bankedit],[data-bksw],[data-bksave],[data-bkcancel],[data-bkdel],[data-modo],[data-anomes],[data-buscaon],[data-buscax],[data-vercontas],[data-golt],[data-bankrestore],[data-banco],[data-fotodel],[data-fotoaj],[data-fontedel],[data-dup],[data-saldoedit],[data-saldocancel],[data-cropok],[data-cropclose],[data-lt],[data-icone],[data-undo],[data-mesjump],[data-pickmes],[data-qt],[data-qq],[data-bankadd],[data-bankdel],[data-setmes],[data-tema],[data-sair],[data-export],[data-impok],[data-impcancel],[data-page],[data-mstep],[data-pagar],[data-edit],[data-new],[data-cat],[data-ano],[data-goto],[data-copiar],[data-csv],[data-close],[data-ft],[data-fq],[data-addparc],[data-delparc],[data-fat],[data-fatpag],[data-fatadd],[data-divadd],[data-divdel],[data-divok],[data-askdel],[data-del]');
+  const t=e.target.closest('[data-divedit],[data-diveditx],[data-partes],[data-calfor],[data-calclose],[data-calnav],[data-calpick],[data-google],[data-recarregar],[data-esqueci],[data-addrow],[data-jump],[data-bankedit],[data-bksw],[data-bksave],[data-bkcancel],[data-bkdel],[data-modo],[data-anomes],[data-buscaon],[data-buscax],[data-vercontas],[data-golt],[data-bankrestore],[data-banco],[data-fotodel],[data-fotoaj],[data-fontedel],[data-dup],[data-saldoedit],[data-saldocancel],[data-cropok],[data-cropclose],[data-lt],[data-icone],[data-undo],[data-mesjump],[data-pickmes],[data-qt],[data-qq],[data-bankadd],[data-bankdel],[data-setmes],[data-tema],[data-sair],[data-export],[data-impok],[data-impcancel],[data-page],[data-mstep],[data-pagar],[data-edit],[data-new],[data-cat],[data-ano],[data-goto],[data-copiar],[data-proxmes],[data-csv],[data-close],[data-ft],[data-fq],[data-addparc],[data-delparc],[data-fat],[data-fatpag],[data-fatadd],[data-divadd],[data-divdel],[data-divok],[data-askdel],[data-del]');
   if(!t) return;
   const d=t.dataset;
   if(d.icone){ setIcone({id:d.icone}); toast('ícone salvo'); return; }
@@ -2263,6 +2324,7 @@ document.addEventListener('click',e=>{
   if(d.cat!==undefined){ ui.cat=d.cat||null; ui.lt='gastos'; const ir=ui.page!=='lanc'; ui.page='lanc'; saveUi(); render(); if(ir) window.scrollTo({top:0}); return; }
   if(d.ano){ ui.ano=d.ano; render(); return; }
   if(d.copiar){ repetirFixas(); return; }
+  if(d.proxmes){ levarProxMes(); return; }
   if(d.csv){ exportCsv(); return; }
   if(d.ft){ readForm(); form.tipo=d.ft; if(form.tipo==='entrada'&&form.quem==='juntos') form.quem='lais'; if(d.ft==='conta'&&form.pago===undefined) form.pago=false; drawSheet(); return; }
   if(d.fq){ readForm(); form.quem=d.fq; drawSheet(); return; }
@@ -2294,6 +2356,7 @@ document.addEventListener('change',async e=>{ if(e.target.id==='contLanc'){ ui.c
 addEventListener('scroll',()=>{ if(cal&&Date.now()-(cal.t||0)>400){ cal=null; drawCal(); } },{passive:true});
 document.addEventListener('toggle',e=>{ const d=e.target; if(d.dataset?.fold){ ui.fold={...(ui.fold||{}),[d.dataset.fold]:d.open}; } },true);
 document.addEventListener('change',e=>{ const t=e.target; if(/^p[ecg]-quem$/.test(t.id||'')) t.className='pt-q '+t.value; });
+document.addEventListener('change',e=>{ if(e.target.id==='f-rec'&&form){ readForm(); drawSheet(); } });
 document.addEventListener('submit',e=>{ if(e.target.id==='sheet'){e.preventDefault();submit();} if(e.target.id==='loginF'){e.preventDefault();doLogin();} if(e.target.id==='novaF'){e.preventDefault();salvarNovaSenha();} if(e.target.id==='gF'){ e.preventDefault(); const o={id:'saldo_'+ui.mes,tipo:'saldo',mes:ui.mes}; for(const [k] of SALDO_K){ const v=parseV($('#g-'+k).value||'0'); o[k]=isFinite(v)?v:0; } ui.editSaldo=false; safe(store.put(o),'valores guardados'); return; } const qm=/^(q|s|ae|ac|ag|pe|pc|pg)F$/.exec(e.target.id); if(qm){e.preventDefault(); const qs=$('#'+qm[1]+'-quem'); if(qs) ui.qquem=qs.value; quickAdd(qm[1]);} });
 document.addEventListener('input',e=>{
   if(e.target.id==='temaCor'){ applyTema(temaCustom(e.target.value)); return; }
