@@ -1171,17 +1171,19 @@ function afterLoginFb(){
     const pend=new Set(outbox.map(opId));
     for(const ch of snap.docChanges()){ if(pend.has(ch.doc.id)) continue; if(ch.type==='removed') items.delete(ch.doc.id); else { items.set(ch.doc.id,{...ch.doc.data(),id:ch.doc.id}); if(ch.doc.id===perfilId()) loadPerfil(); } }
     // first full answer from the server: drop what the other one deleted (never what is still waiting to go up)
-    if(!conferido&&!snap.metadata.fromCache){ conferido=true; const ids=new Set(snap.docs.map(d=>d.id)); for(const k of [...items.keys()]) if(!ids.has(k)&&!pend.has(k)) items.delete(k); flush(); }
+    let agora=false;
+    if(!conferido&&!snap.metadata.fromCache){ conferido=true; agora=true; const ids=new Set(snap.docs.map(d=>d.id)); for(const k of [...items.keys()]) if(!ids.has(k)&&!pend.has(k)) items.delete(k); flush(); }
     guardarCache();
-    if(primeira){ primeira=false;
+    if(primeira){ primeira=false; loadPerfil(); presencaFb(); bannerMsg=''; ready=true; render(); if(!agora) return; }
+    if(agora){
       // the first answer can come from this device's (empty) copy: ask the server before deciding the base is new
       const temBase=()=>[...items.values()].some(i=>i.tipo==='gasto'||i.tipo==='conta'||i.tipo==='entrada');
       if(!temBase()){ let falta=!snap.metadata.fromCache;
         try{ const sv=await fbDb.collection('lancamentos').get({source:'server'}); sv.docs.forEach(d=>items.set(d.id,{...d.data(),id:d.id})); falta=!temBase(); }catch(e){}
         if(falta) await seedInicial(); }
       await trazerDoAparelho();
-      loadPerfil(); fonteInicial(); migrarSaldos(); presencaFb();
-      bannerMsg=''; ready=true; render(); setTimeout(autoParcelas,400); return; }
+      loadPerfil(); fonteInicial(); migrarSaldos();
+      bannerMsg=''; ready=true; render(); setTimeout(async()=>{ await limparRepetidos(); autoParcelas(); },400); return; }
     renderSoon();
   }, async e=>{ fbUn=null;
     // an expired login looks like "no permission": sign in again once before giving up (the data stays on screen)
@@ -1191,12 +1193,38 @@ function afterLoginFb(){
     else foraDoAr(); });
 }
 // once per device: whatever was waiting on this phone from the old server (unsent changes, the saved copy) goes up
+// ---------- repeated items ----------
+const normD=d=>String(d||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/\s*\/\s*/g,'/').replace(/\s+/g,' ').trim();
+const chaveDup=i=>[i.tipo,i.mes,i.quem,i.data||'',Math.round((+i.valor||0)*100),normD(i.desc)].join('|');
+const ehAuto=i=>i.auto||/^(auto|rec|fixa)_/.test(i.id||'');
+const ehSeed=i=>/^[as]\d+$/.test(i.id||'');
+// keeps one of each: a bill the app repeated by itself next to the same bill typed by hand, or the very same line twice
+// (same date, value, name and who). the extra copy is hidden (removido), never deleted, and can be brought back.
+async function limparRepetidos(){
+  if(!canWrite||!store) return 0;
+  const vivos=live(), tirar=new Map();
+  const melhor=l=>[...l].sort((a,b)=>(ehAuto(a)-ehAuto(b))||((b.pago?1:0)-(a.pago?1:0))||((b.partes?.length||0)-(a.partes?.length||0))||((b.parciais?.length||0)-(a.parciais?.length||0))||String(a.id).localeCompare(String(b.id)))[0];
+  // a) the app's own copy of a bill that already exists that month (same who and name)
+  const g=new Map(); for(const i of vivos){ if(i.tipo!=='conta') continue; const k=i.mes+'|'+i.quem+'|'+normD(i.desc); if(!g.has(k)) g.set(k,[]); g.get(k).push(i); }
+  for(const l of g.values()){ if(l.length<2||!l.some(ehAuto)) continue; const fica=melhor(l); for(const i of l) if(i!==fica&&ehAuto(i)) tirar.set(i.id,fica.id); }
+  // b) the very same line twice (not two lines of the original spreadsheet, and not one confirmed as "salvar mesmo assim")
+  const e=new Map(); for(const i of vivos){ if(tirar.has(i.id)||i.dupOk) continue; const k=chaveDup(i); if(!e.has(k)) e.set(k,[]); e.get(k).push(i); }
+  for(const l of e.values()){ if(l.length<2) continue; if(l.filter(ehSeed).length===l.length) continue; const fica=melhor(l); for(const i of l) if(i!==fica&&!ehSeed(i)) tirar.set(i.id,fica.id); }
+  if(!tirar.size) return 0;
+  const ids=[...tirar.keys()];
+  for(const id of ids){ const it=items.get(id); if(it) await store.put({...it,removido:true,repetido:tirar.get(id)}); }
+  toast(`${ids.length} lançamento${ids.length>1?'s':''} repetido${ids.length>1?'s':''} escondido${ids.length>1?'s':''}`,'check',{undo:()=>restaurarRepetidos(ids)});
+  render(); return ids.length;
+}
+async function restaurarRepetidos(ids){ ids=ids||[...items.values()].filter(i=>i.repetido&&i.removido).map(i=>i.id);
+  for(const id of ids){ const it=items.get(id); if(!it) continue; const o={...it,removido:false,dupOk:true}; delete o.repetido; await store.put(o); }
+  toast(`${ids.length} lançamento${ids.length>1?'s':''} de volta`); render(); }
 async function trazerDoAparelho(){
   if(lsGet('fin-fb-migrado')) return;
   try{
     let cache=null; try{ cache=JSON.parse(localStorage.getItem('fin-cache')||'null'); }catch(_){}
-    const novos=(cache||[]).filter(i=>i&&i.id&&!items.has(i.id));
-    for(const o of outbox){ if(o.k==='put'&&o.it?.id) novos.push(o.it); }
+    const ja=new Set(live().map(chaveDup));
+    const novos=(cache||[]).filter(i=>i&&i.id&&!items.has(i.id)&&!ja.has(chaveDup(i)));
     if(novos.length){ await store.bulk(novos); toast(`${novos.length} lançamento${novos.length>1?'s':''} deste aparelho foram para a nuvem`,'upload'); }
     for(const o of outbox.slice()) if(o.k==='del'&&o.id&&!o.s) store.del(o.id);
     localStorage.setItem('fin-fb-migrado','1');
@@ -1863,7 +1891,7 @@ async function quickAdd(p,force){
   const desc=$('#'+p+'-desc').value.trim(), raw=$('#'+p+'-valor').value, v=parseV(raw), data=$('#'+p+'-data').value||null;
   if(!desc) return err('escreva o que foi.'); if(raw===''||!(v>=0)) return err('digite o valor, por exemplo 45,90.');
   const tipo=f.dataset.tipo; let quem=ui.qquem||'juntos'; if(tipo==='entrada'&&quem==='juntos') quem='lais';
-  const base={tipo,quem,desc,valor:v,data,mes:(data||ui.mes).slice(0,7)};
+  const base={tipo,quem,desc,valor:v,data,mes:(data||ui.mes).slice(0,7)}; if(force) base.dupOk=true;
   if(tipo==='conta'&&/^p[ecg]$/.test(p)&&data&&data.slice(0,7)===addM(ui.mes,1)) base.mes=ui.mes;
   if(tipo==='conta'){ base.pago=false; const sel=$('#'+p+'-bank'), auto=banco({tipo:'conta',desc,quem})||'', b=sel?sel.value:auto; if(sel&&b&&b!==auto) base.banco=b==='boleto'?'':b;
     const dc=BK()[b||auto]?.dia; if(dc){ base.data=diaNoMes(base.mes,dc); } }
@@ -2068,7 +2096,7 @@ function pAjustes(){
   <section class="card"><div class="card-h"><h2>onde ficam os dados</h2><span class="tag">${n} lançamentos</span></div>
     <div class="opt-row"><span class="tico">${ic(mode==='local'?'phone':'cloud','sm')}</span><span><b>${where[0]}</b><small>${where[1]}</small></span></div>
     ${mode==='nuvem'?`<div class="opt-row"><span class="tico">${ic('logout','sm')}</span><span><b>sair desta conta</b><small>o app pede email e senha de novo.</small></span><button class="pill-btn" data-sair="1">sair</button></div>`:''}</section></div>
-  <div class="col"><section class="card"><div class="card-h"><h2>backup</h2></div>
+  <div class="col">${(()=>{ const n=[...items.values()].filter(i=>i.repetido&&i.removido).length; return n&&canWrite?`<section class="card"><div class="opt-row"><span class="tico">${ic('layers','sm')}</span><span><b>${n} repetido${n>1?'s':''} escondido${n>1?'s':''}</b><small>o app esconde lançamentos que apareceram duas vezes. se algum era de verdade, traga de volta.</small></span><button class="pill-btn" data-restrep="1">trazer de volta</button></div></section>`:''; })()}<section class="card"><div class="card-h"><h2>backup</h2></div>
     <div class="opt-row"><span class="tico">${ic('down','sm')}</span><span><b>baixar backup</b><small>um arquivo .json com tudo.</small></span><button class="pill-btn" data-export="1">baixar</button></div>
     <div class="opt-row"><span class="tico">${ic('file','sm')}</span><span><b>baixar planilha</b><small>.csv para o excel ou google planilhas.</small></span><button class="pill-btn" data-csv="1">baixar</button></div>
     <div class="opt-row"><span class="tico">${ic('upload','sm')}</span><span><b>importar backup</b><small>o que tiver o mesmo código é atualizado, nada é apagado.</small></span>${canWrite?`<label class="pill-btn fileb">escolher<input type="file" id="impFile" accept=".json,.csv,application/json,text/csv"></label>`:''}</div>
@@ -2262,7 +2290,7 @@ async function exportCsv(){
 
 // ---------- events ----------
 document.addEventListener('click',e=>{
-  const t=e.target.closest('[data-divedit],[data-diveditx],[data-partes],[data-calfor],[data-calclose],[data-calnav],[data-calpick],[data-google],[data-recarregar],[data-esqueci],[data-addrow],[data-jump],[data-bankedit],[data-bksw],[data-bksave],[data-bkcancel],[data-bkdel],[data-modo],[data-anomes],[data-buscaon],[data-buscax],[data-vercontas],[data-golt],[data-bankrestore],[data-banco],[data-fotodel],[data-fotoaj],[data-fontedel],[data-dup],[data-saldoedit],[data-saldocancel],[data-cropok],[data-cropclose],[data-lt],[data-icone],[data-undo],[data-mesjump],[data-pickmes],[data-qt],[data-qq],[data-bankadd],[data-bankdel],[data-setmes],[data-tema],[data-sair],[data-export],[data-impok],[data-impcancel],[data-page],[data-mstep],[data-pagar],[data-edit],[data-new],[data-cat],[data-ano],[data-goto],[data-copiar],[data-proxmes],[data-csv],[data-close],[data-ft],[data-fq],[data-addparc],[data-delparc],[data-fat],[data-fatpag],[data-fatadd],[data-divadd],[data-divdel],[data-divok],[data-askdel],[data-del]');
+  const t=e.target.closest('[data-restrep],[data-divedit],[data-diveditx],[data-partes],[data-calfor],[data-calclose],[data-calnav],[data-calpick],[data-google],[data-recarregar],[data-esqueci],[data-addrow],[data-jump],[data-bankedit],[data-bksw],[data-bksave],[data-bkcancel],[data-bkdel],[data-modo],[data-anomes],[data-buscaon],[data-buscax],[data-vercontas],[data-golt],[data-bankrestore],[data-banco],[data-fotodel],[data-fotoaj],[data-fontedel],[data-dup],[data-saldoedit],[data-saldocancel],[data-cropok],[data-cropclose],[data-lt],[data-icone],[data-undo],[data-mesjump],[data-pickmes],[data-qt],[data-qq],[data-bankadd],[data-bankdel],[data-setmes],[data-tema],[data-sair],[data-export],[data-impok],[data-impcancel],[data-page],[data-mstep],[data-pagar],[data-edit],[data-new],[data-cat],[data-ano],[data-goto],[data-copiar],[data-proxmes],[data-csv],[data-close],[data-ft],[data-fq],[data-addparc],[data-delparc],[data-fat],[data-fatpag],[data-fatadd],[data-divadd],[data-divdel],[data-divok],[data-askdel],[data-del]');
   if(!t) return;
   const d=t.dataset;
   if(d.icone){ setIcone({id:d.icone}); toast('ícone salvo'); return; }
@@ -2354,6 +2382,7 @@ document.addEventListener('click',e=>{
   if(d.del){ const id=form.id, old=items.get(id); form=null; drawSheet(); if(!old) return;
     const soft=old.auto||(old.tipo==='conta'&&parc(old.desc));
     safe(soft?store.patch(id,{removido:true}):store.del(id)).then(()=>toast('excluído','trash',{undo:()=>{ const {removido,...back}=old; return safe(store.put(back),'voltou'); }})); return; }
+  if(d.restrep){ restaurarRepetidos(); return; }
   if(d.undo){ const f=toast.undo; toast.undo=null; $('#toastHost').innerHTML=''; f?.(); return; }
 });
 document.addEventListener('change',async e=>{ if(e.target.id==='contLanc'){ ui.cont=e.target.checked; try{localStorage.setItem('fin-cont',ui.cont?'1':'0')}catch(_){} return; } if(e.target.id==='fonteFile'&&e.target.files.length){ await lerFontes([...e.target.files]); e.target.value=''; return; } if(e.target.id==='fotoFile'&&e.target.files[0]){ try{ const o=await lerOriginal(e.target.files[0]); try{localStorage.setItem('fin-foto-orig',o)}catch(_){} abrirFoto(o); }catch(_){ toast('não consegui abrir essa foto.','alert'); } e.target.value=''; return; } if(e.target.dataset?.meta!==undefined){ const c=e.target.dataset.meta, id='meta_'+slug(c), raw=e.target.value.trim(), v=parseV(raw);
